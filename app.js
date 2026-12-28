@@ -38,13 +38,50 @@ const digits = s => String(s).replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.in
 // توحيد الحروف علشان البحث يلاقي "أسواق" لو كتبت "اسواق"
 const norm = s => digits(s).toLowerCase().replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/[\u064b-\u0652ـ]/g, '').replace(/\s+/g, ' ').trim();
 const uniq = a => [...new Set(a.filter(Boolean))].sort();
-const cleanUser = u => digits(u).trim().toLowerCase();
-const validUser = u => /^[a-z0-9][a-z0-9._-]{1,29}$/.test(u);
-const toEmail = u => cleanUser(u) + DOMAIN;
+// اسم الدخول عربي أو إنجليزي. "أحمد" و"احمد" نفس الحساب.
+const cleanUser = u => norm(u).replace(/[\u200b-\u200f\u061c]/g, '');
+const validUser = u => /^[a-z0-9\u0621-\u064a][a-z0-9\u0621-\u064a ._-]{1,29}$/.test(u);
+// Firebase بيقبل إيميل بحروف إنجليزي بس، فالاسم العربي بيتحول بـ Punycode (نفس طريقة أسماء المواقع العربي)
+const PUNY = (() => {
+  const base = 36, tMin = 1, tMax = 26, skew = 38, damp = 700;
+  const adapt = (d, n, first) => { d = first ? Math.floor(d / damp) : d >> 1; d += Math.floor(d / n); let k = 0;
+    for (; d > ((base - tMin) * tMax) >> 1; k += base) d = Math.floor(d / (base - tMin)); return k + Math.floor((base - tMin + 1) * d / (d + skew)); };
+  const dig = d => String.fromCharCode(d + 22 + 75 * (d < 26));
+  const val = c => { c = c.charCodeAt(0); return c - 48 < 10 ? c - 22 : c - 97 < 26 ? c - 97 : base; };
+  const encode = str => {
+    const cps = [...str].map(c => c.codePointAt(0)); let out = cps.filter(c => c < 128).map(c => String.fromCharCode(c)).join('');
+    let h = out.length, b = h, n = 128, delta = 0, bias = 72; if (b) out += '-';
+    while (h < cps.length) {
+      const m = Math.min(...cps.filter(c => c >= n)); delta += (m - n) * (h + 1); n = m;
+      for (const c of cps) {
+        if (c < n) delta++;
+        if (c === n) { let q = delta;
+          for (let k = base; ; k += base) { const t = k <= bias ? tMin : k >= bias + tMax ? tMax : k - bias; if (q < t) break;
+            out += dig(t + (q - t) % (base - t)); q = Math.floor((q - t) / (base - t)); }
+          out += dig(q); bias = adapt(delta, h + 1, h === b); delta = 0; h++; }
+      }
+      delta++; n++;
+    }
+    return out;
+  };
+  const decode = s => {
+    const out = []; let i = 0, n = 128, bias = 72, p = s.lastIndexOf('-');
+    if (p > 0) { for (const c of s.slice(0, p)) out.push(c.charCodeAt(0)); p++; } else p = 0;
+    while (p < s.length) {
+      const old = i;
+      for (let w = 1, k = base; ; k += base) { const d = val(s[p++]); i += d * w; const t = k <= bias ? tMin : k >= bias + tMax ? tMax : k - bias; if (d < t) break; w *= base - t; }
+      bias = adapt(i - old, out.length + 1, old === 0); n += Math.floor(i / (out.length + 1)); i %= out.length + 1; out.splice(i++, 0, n);
+    }
+    return String.fromCodePoint(...out);
+  };
+  return { encode, decode };
+})();
+const userKey = u => { u = cleanUser(u).replace(/ /g, '_'); return /^[\x21-\x7e]+$/.test(u) ? u : 'xn--' + PUNY.encode(u); };
+const toEmail = u => userKey(u) + DOMAIN;
 // المناديب بيدخلوا باسم المستخدم بس. Firebase لازم ياخد كلمة سر، فبنعملها من الاسم نفسه.
 // ده مش حماية: أي حد يعرف اسم مندوب يقدر يدخل بيه. المدير بس اللي ليه كلمة سر حقيقية.
-const repPass = u => `ns3x1-${cleanUser(u)}-rep`;
-const showUser = e => e.replace(DOMAIN, '');
+const repPass = u => `ns3x1-${userKey(u)}-rep`;
+const showUser = e => { const k = e.replace(DOMAIN, ''); try { return (k.startsWith('xn--') ? PUNY.decode(k.slice(4)) : k).replace(/_/g, ' '); } catch { return k; } };
 
 let toastTimer;
 function toast(msg, bad) {
@@ -61,7 +98,7 @@ function explain(e) {
   if (/permission-denied/.test(c)) return 'العملية مرفوضة. راجع قواعد Firestore وصلاحية الحساب.';
   if (/email-already-in-use/.test(c)) return 'اسم المستخدم ده متسجل قبل كده. اختار اسم تاني.';
   if (/weak-password/.test(c)) return 'كلمة السر لازم تكون 6 حروف أو أرقام على الأقل.';
-  if (/invalid-email/.test(c)) return 'اسم المستخدم حروف إنجليزي وأرقام بس، من غير مسافات.';
+  if (/invalid-email/.test(c)) return 'الاسم ده مش مقبول. جرب اسم أقصر من غير رموز.';
   if (/operation-not-allowed|configuration-not-found/.test(c)) return 'فعّل Email/Password من Authentication في Firebase.';
   return 'حصل خطأ: ' + (e?.message || c);
 }
@@ -80,7 +117,7 @@ function start() {
   const S = { user: null, me: null, view: 'customers', customers: [], byCode: new Map(), catalog: DEFAULT_CATALOG,
     round: { start: '2000-01-01' }, mine: [], visits: [], users: [], f: { q: '', region: '', leader: '', status: 'todo', shown: 50 },
     rf: { from: '', to: '', region: '', leader: '' }, code: null, custVersion: null };
-  let subs = [], resultsSub = null, session = 0;
+  let subs = [], resultsSub = null, session = 0, typedName = '';
   const isAdmin = () => S.me?.role === 'admin';
   const active = () => S.catalog.products.filter(p => p.active);
 
@@ -95,7 +132,7 @@ function start() {
       let snap = await getDoc(ref);
       if (!snap.exists()) {
         // أول دخول: المدير الرئيسي بياخد صلاحية مدير، وأي اسم تاني بيبقى مندوب
-        const first = user.email === OWNER ? { name: 'المدير', role: 'admin', active: true } : { name: showUser(user.email), role: 'rep', active: true };
+        const first = user.email === OWNER ? { name: 'المدير', role: 'admin', active: true } : { name: (typedName || showUser(user.email)).slice(0, 40), role: 'rep', active: true };
         try { await setDoc(ref, first); snap = await getDoc(ref); }
         catch (e) { if (e.code === 'permission-denied') return blocked(); throw e; }
       }
@@ -113,13 +150,13 @@ function start() {
   function blocked() {
     app.innerHTML = `<div class="login stack"><h1>الحساب ده مش متفعل</h1>
       <p>المدير وقّف الحساب ده. اطلب منه يفعّله من صفحة المستخدمين.</p>
-      <p class="soft num">${esc(showUser(S.user.email))}</p><button class="btn main" id="out">خروج</button></div>`;
+      <p class="soft"><bdi>${esc(showUser(S.user.email))}</bdi></p><button class="btn main" id="out">خروج</button></div>`;
     $('#out').onclick = () => signOut(auth);
   }
 
   function loginView() {
     app.innerHTML = `<form class="login stack"><div class="sign"><b>سيرفي الأسعار</b>نسكافيه <bdi dir="ltr">3×1</bdi></div>
-      <label class="f">اسم المستخدم<input name="u" autocomplete="username" autocapitalize="none" dir="ltr" required></label>
+      <label class="f">اسمك<input name="u" autocomplete="username" autocapitalize="none" dir="auto" maxlength="30" required></label>
       <label class="f" id="pw" hidden>كلمة السر<input name="p" type="password" autocomplete="current-password" dir="ltr"></label>
       <p class="err" role="alert"></p><button class="btn main" style="width:100%">دخول</button></form>`;
     const f = $('form'), pw = $('#pw'), err = $('.err', f);
@@ -130,9 +167,9 @@ function start() {
     f.onsubmit = async e => {
       e.preventDefault();
       const u = cleanUser(f.u.value), b = $('button', f);
-      if (!validUser(u)) { err.textContent = 'اسم المستخدم حروف إنجليزي وأرقام بس، من غير مسافات.'; return; }
+      if (!validUser(u)) { err.textContent = 'اكتب اسم من حرفين لـ 30 حرف، عربي أو إنجليزي، من غير رموز.'; return; }
       if (!pw.hidden && !f.p.value) { err.textContent = 'اكتب كلمة السر.'; f.p.focus(); return; }
-      b.disabled = true; err.textContent = '';
+      b.disabled = true; err.textContent = ''; typedName = f.u.value.trim().replace(/\s+/g, ' ');
       const noMatch = x => /invalid-credential|wrong-password|user-not-found|invalid-login/.test(x?.code || '');
       try {
         if (!pw.hidden) return await signInWithEmailAndPassword(auth, toEmail(u), f.p.value);
@@ -426,21 +463,21 @@ function start() {
   function usersView(m) {
     const keep = $('#nu') && Object.fromEntries(new FormData($('#nu')));
     m.innerHTML = `<h1>المستخدمين</h1><form id="nu" class="panel stack"><h2>ضيف مستخدم</h2><div class="row"><label class="f">الاسم<input name="name" required></label>
-      <label class="f">اسم المستخدم بالإنجليزي<input name="u" dir="ltr" autocapitalize="none" autocomplete="off" placeholder="ahmed" required></label>
+      <label class="f">اسم الدخول<input name="u" dir="auto" autocapitalize="none" autocomplete="off" maxlength="30" required></label>
       <label class="f">الصلاحية<select name="role"><option value="rep">مندوب</option><option value="admin">مدير</option></select></label>
       <label class="f" id="npw" hidden>كلمة السر<input name="p" dir="ltr" minlength="6" autocomplete="new-password"></label></div>
       <p class="soft" id="nhint"></p><button class="btn main">ضيف المستخدم</button></form>
-      <div class="scroll"><table><thead><tr><th>الاسم</th><th>اسم المستخدم</th><th>الصلاحية</th><th></th></tr></thead><tbody>${S.users.map(u => `<tr><td>${esc(u.name)}</td><td><span class="num">${esc(showUser(u.email))}</span></td>
+      <div class="scroll"><table><thead><tr><th>الاسم</th><th>اسم الدخول</th><th>الصلاحية</th><th></th></tr></thead><tbody>${S.users.map(u => `<tr><td>${esc(u.name)}</td><td><bdi>${esc(showUser(u.email))}</bdi></td>
         <td>${u.role === 'admin' ? 'مدير' : 'مندوب'}</td><td>${u.email === S.user.email ? '<span class="soft">حسابك</span>' : `<button class="btn small ${u.active ? 'danger' : ''}" data-u="${esc(u.email)}">${u.active ? 'وقّف الحساب' : 'فعّل الحساب'}</button>`}</td></tr>`).join('')}</tbody></table></div>`;
     if (keep) for (const [k, v] of Object.entries(keep)) $('#nu').elements[k].value = v;
     const syncRole = () => { const adm = $('#nu').role.value === 'admin'; $('#npw').hidden = !adm; $('#nu').p.required = adm;
-      $('#nhint').textContent = adm ? 'المدير بيدخل باسم المستخدم وكلمة السر. سلّمه كلمة السر بنفسك، لأنها مش هتظهر تاني.' : 'مش لازم تضيف المناديب. أي حد يكتب اسم جديد في شاشة الدخول بيتعمله حساب مندوب لوحده. ضيف هنا بس لو عاوز تحدد اسمه بالعربي.'; };
+      $('#nhint').textContent = adm ? 'المدير بيدخل باسم المستخدم وكلمة السر. سلّمه كلمة السر بنفسك، لأنها مش هتظهر تاني.' : 'مش لازم تضيف المناديب. أي حد يكتب اسمه في شاشة الدخول بيتعمله حساب مندوب لوحده. استخدم الفورم ده أساسًا لإضافة مدير.'; };
     $('#nu').role.onchange = syncRole; syncRole();
     $('#nu').onsubmit = async e => {
       e.preventDefault();
       const f = e.target, b = $('.main', f), email = toEmail(f.u.value), name = f.name.value.trim(), role = f.role.value;
-      if (cleanUser(f.u.value) === 'admin') return toast('الاسم admin محجوز للمدير الرئيسي. اختار اسم تاني.', true);
-      if (!validUser(cleanUser(f.u.value))) return toast('اسم المستخدم حروف إنجليزي وأرقام بس، من غير مسافات، ومن 2 لـ 30 حرف.', true);
+      if (toEmail(f.u.value) === OWNER) return toast('الاسم admin محجوز للمدير الرئيسي. اختار اسم تاني.', true);
+      if (!validUser(cleanUser(f.u.value))) return toast('اسم المستخدم من حرفين لـ 30 حرف، عربي أو إنجليزي، من غير رموز.', true);
       b.disabled = true;
       // تطبيق تاني مؤقت علشان إنشاء الحساب ما يخرجش المدير من حسابه
       const tmp = initializeApp(firebaseConfig, 'new-user-' + Date.now());
