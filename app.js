@@ -40,6 +40,9 @@ const uniq = a => [...new Set(a.filter(Boolean))].sort();
 const cleanUser = u => digits(u).trim().toLowerCase();
 const validUser = u => /^[a-z0-9][a-z0-9._-]{1,29}$/.test(u);
 const toEmail = u => cleanUser(u) + DOMAIN;
+// المناديب بيدخلوا باسم المستخدم بس. Firebase لازم ياخد كلمة سر، فبنعملها من الاسم نفسه.
+// ده مش حماية: أي حد يعرف اسم مندوب يقدر يدخل بيه. المدير بس اللي ليه كلمة سر حقيقية.
+const repPass = u => `ns3x1-${cleanUser(u)}-rep`;
 const showUser = e => e.replace(DOMAIN, '');
 
 let toastTimer;
@@ -115,16 +118,32 @@ function start() {
   function loginView() {
     app.innerHTML = `<form class="login stack"><div class="sign"><b>سيرفي الأسعار</b>نسكافيه <bdi dir="ltr">3×1</bdi></div>
       <label class="f">اسم المستخدم<input name="u" autocomplete="username" autocapitalize="none" dir="ltr" required></label>
-      <label class="f">كلمة السر<input name="p" type="password" autocomplete="current-password" dir="ltr" required></label>
+      <label class="f" id="pw" hidden>كلمة السر<input name="p" type="password" autocomplete="current-password" dir="ltr"></label>
       <p class="err" role="alert"></p><button class="btn main" style="width:100%">دخول</button></form>`;
-    $('form').onsubmit = async e => {
+    const f = $('form'), pw = $('#pw'), err = $('.err', f);
+    const needPw = () => cleanUser(f.u.value) === 'admin';
+    const syncPw = () => { if (needPw()) pw.hidden = false; };
+    // تغيير الاسم بيرجّع الشاشة لاسم المستخدم بس، إلا لو الاسم admin
+    f.u.oninput = () => { if (!needPw()) { pw.hidden = true; f.p.value = ''; } syncPw(); err.textContent = ''; };
+    f.onsubmit = async e => {
       e.preventDefault();
-      const f = e.target, b = $('button', f);
-      if (!validUser(cleanUser(f.u.value))) { $('.err').textContent = 'اسم المستخدم حروف إنجليزي وأرقام بس، من غير مسافات.'; return; }
-      b.disabled = true; $('.err').textContent = '';
-      try { await signInWithEmailAndPassword(auth, toEmail(f.u.value), f.p.value); }
-      catch (x) { $('.err').textContent = explain(x); b.disabled = false; }
+      const u = cleanUser(f.u.value), b = $('button', f);
+      if (!validUser(u)) { err.textContent = 'اسم المستخدم حروف إنجليزي وأرقام بس، من غير مسافات.'; return; }
+      if (!pw.hidden && !f.p.value) { err.textContent = 'اكتب كلمة السر.'; f.p.focus(); return; }
+      b.disabled = true; err.textContent = '';
+      try {
+        if (!pw.hidden && f.p.value) await signInWithEmailAndPassword(auth, toEmail(u), f.p.value);
+        else await signInWithEmailAndPassword(auth, toEmail(u), repPass(u));
+      } catch (x) {
+        b.disabled = false;
+        if (pw.hidden && /invalid-credential|wrong-password|user-not-found/.test(x.code || '')) {
+          // يا إما الاسم مش متسجل، يا إما ده حساب مدير ليه كلمة سر
+          pw.hidden = false; f.p.focus();
+          err.textContent = 'الاسم ده مش متسجل كمندوب. لو ده حساب مدير اكتب كلمة السر، ولو إنت مندوب راجع المدير.';
+        } else err.textContent = explain(x);
+      }
     };
+    syncPw();
   }
 
   /* ---------- البيانات ---------- */
@@ -400,24 +419,28 @@ function start() {
     const keep = $('#nu') && Object.fromEntries(new FormData($('#nu')));
     m.innerHTML = `<h1>المستخدمين</h1><form id="nu" class="panel stack"><h2>ضيف مستخدم</h2><div class="row"><label class="f">الاسم<input name="name" required></label>
       <label class="f">اسم المستخدم بالإنجليزي<input name="u" dir="ltr" autocapitalize="none" autocomplete="off" placeholder="ahmed" required></label>
-      <label class="f">كلمة السر<input name="p" dir="ltr" minlength="6" autocomplete="new-password" required></label>
-      <label class="f">الصلاحية<select name="role"><option value="rep">مندوب</option><option value="admin">مدير</option></select></label></div>
-      <p class="soft">سلّم المستخدم اسمه وكلمة السر بنفسك، لأن كلمة السر مش هتظهر تاني.</p><button class="btn main">ضيف المستخدم</button></form>
+      <label class="f">الصلاحية<select name="role"><option value="rep">مندوب</option><option value="admin">مدير</option></select></label>
+      <label class="f" id="npw" hidden>كلمة السر<input name="p" dir="ltr" minlength="6" autocomplete="new-password"></label></div>
+      <p class="soft" id="nhint"></p><button class="btn main">ضيف المستخدم</button></form>
       <div class="scroll"><table><thead><tr><th>الاسم</th><th>اسم المستخدم</th><th>الصلاحية</th><th></th></tr></thead><tbody>${S.users.map(u => `<tr><td>${esc(u.name)}</td><td><span class="num">${esc(showUser(u.email))}</span></td>
         <td>${u.role === 'admin' ? 'مدير' : 'مندوب'}</td><td>${u.email === S.user.email ? '<span class="soft">حسابك</span>' : `<button class="btn small ${u.active ? 'danger' : ''}" data-u="${esc(u.email)}">${u.active ? 'وقّف الحساب' : 'فعّل الحساب'}</button>`}</td></tr>`).join('')}</tbody></table></div>`;
     if (keep) for (const [k, v] of Object.entries(keep)) $('#nu').elements[k].value = v;
+    const syncRole = () => { const adm = $('#nu').role.value === 'admin'; $('#npw').hidden = !adm; $('#nu').p.required = adm;
+      $('#nhint').textContent = adm ? 'المدير بيدخل باسم المستخدم وكلمة السر. سلّمه كلمة السر بنفسك، لأنها مش هتظهر تاني.' : 'المندوب بيدخل باسم المستخدم بس، من غير كلمة سر.'; };
+    $('#nu').role.onchange = syncRole; syncRole();
     $('#nu').onsubmit = async e => {
       e.preventDefault();
-      const f = e.target, b = $('.main', f), email = toEmail(f.u.value), name = f.name.value.trim();
+      const f = e.target, b = $('.main', f), email = toEmail(f.u.value), name = f.name.value.trim(), role = f.role.value;
+      if (cleanUser(f.u.value) === 'admin') return toast('الاسم admin محجوز للمدير الرئيسي. اختار اسم تاني.', true);
       if (!validUser(cleanUser(f.u.value))) return toast('اسم المستخدم حروف إنجليزي وأرقام بس، من غير مسافات، ومن 2 لـ 30 حرف.', true);
       b.disabled = true;
       // تطبيق تاني مؤقت علشان إنشاء الحساب ما يخرجش المدير من حسابه
       const tmp = initializeApp(firebaseConfig, 'new-user-' + Date.now());
       try {
-        const cred = await createUserWithEmailAndPassword(getAuth(tmp), email, f.p.value);
-        try { await setDoc(doc(db, 'users', email), { name, role: f.role.value, active: true }); }
+        const cred = await createUserWithEmailAndPassword(getAuth(tmp), email, role === 'admin' ? f.p.value : repPass(f.u.value));
+        try { await setDoc(doc(db, 'users', email), { name, role, active: true }); }
         catch (x) { await deleteUser(cred.user); throw x; }
-        const nf = $('#nu'); if (nf) nf.reset(); toast(`${name} اتضاف`);
+        const nf = $('#nu'); if (nf) { nf.reset(); syncRole(); } toast(`${name} اتضاف`);
       } catch (x) { toast(explain(x), true); }
       finally { await deleteApp(tmp); const nb = $('#nu .main'); if (nb) nb.disabled = false; }
     };
