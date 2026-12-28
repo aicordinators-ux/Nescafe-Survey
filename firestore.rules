@@ -19,6 +19,10 @@ service cloud.firestore {
     function admin() {
       return owner() || (signedIn() && me().active == true && me().role == 'admin');
     }
+    // المشرف بيشوف زيارات فريقه بس
+    function supervisorOf(leader) {
+      return signedIn() && me().active == true && me().role == 'supervisor' && me().leader == leader;
+    }
     function validVisit() {
       let d = request.resource.data;
       return d.uid == request.auth.uid
@@ -46,7 +50,7 @@ service cloud.firestore {
       allow write: if admin();
     }
     match /visits/{id} {
-      allow read: if admin() || (member() && resource.data.uid == request.auth.uid);
+      allow read: if admin() || (member() && resource.data.uid == request.auth.uid) || supervisorOf(resource.data.leader);
       allow create: if member() && validVisit();
       allow update: if member() && validVisit()
         && resource.data.uid == request.auth.uid

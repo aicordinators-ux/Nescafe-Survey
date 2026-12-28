@@ -119,6 +119,8 @@ function start() {
     rf: { from: '', to: '', region: '', leader: '' }, code: null, custVersion: null };
   let subs = [], resultsSub = null, session = 0, typedName = '';
   const isAdmin = () => S.me?.role === 'admin';
+  const isSup = () => S.me?.role === 'supervisor';
+  const ROLES = { admin: 'مدير', supervisor: 'مشرف', rep: 'مندوب' };
   const active = () => S.catalog.products.filter(p => p.active);
 
   onAuthStateChanged(auth, async user => {
@@ -201,6 +203,7 @@ function start() {
       S.mine = s.docs.map(d => ({ id: d.id, ...d.data(), pending: d.metadata.hasPendingWrites })).sort((a, b) => b.at - a.at);
       refresh();
     }, fail));
+    if (isSup()) { S.view = 'results'; S.rf.leader = S.me.leader; }
     if (isAdmin()) subs.push(onSnapshot(collection(db, 'users'), s => { S.users = s.docs.map(d => ({ email: d.id, ...d.data() })); refresh('users'); }, fail));
     render();
   }
@@ -223,14 +226,14 @@ function start() {
   function refresh(only) {
     if (!S.me || S.view === 'form' || S.view === 'products' || S.view === 'data') return;
     if (only && S.view !== only) return;
-    if (S.view === 'users' && only !== 'users') return;
+    if (S.view === 'users' && (only !== 'users' || $('#supout')?.children.length)) return;
     if (S.view === 'customers' && $('#list')) { fillFilters(); return fillList(); }
     render();
   }
 
   /* ---------- الهيكل ---------- */
   function render() {
-    const tabs = [['customers', 'العملاء'], ['mine', 'زياراتي']];
+    const tabs = isSup() ? [['results', 'نتايج فريقي'], ['customers', 'العملاء'], ['mine', 'زياراتي']] : [['customers', 'العملاء'], ['mine', 'زياراتي']];
     if (isAdmin()) tabs.push(['results', 'النتايج'], ['products', 'المنتجات'], ['users', 'المستخدمين'], ['data', 'ملف العملاء']);
     app.innerHTML = `<header class="top"><div><strong>سيرفي الأسعار</strong><nav aria-label="الصفحات">${tabs.map(([k, t]) =>
       `<button data-v="${k}" ${S.view === k || (S.view === 'form' && k === 'customers') ? 'aria-current="page"' : ''}>${t}</button>`).join('')}</nav>
@@ -358,10 +361,17 @@ function start() {
   /* ---------- النتايج ---------- */
   function watchResults() {
     resultsSub?.();
-    resultsSub = onSnapshot(query(collection(db, 'visits'), where('date', '>=', S.rf.from), where('date', '<=', S.rf.to)), s => {
-      S.visits = s.docs.map(d => ({ id: d.id, ...d.data() })).sort((a, b) => b.at - a.at); fillResults();
+    // المشرف بيجيب زيارات فريقه بس (القواعد بترفض غير كده)، والتاريخ بيتفلتر هنا
+    const q = isSup() ? query(collection(db, 'visits'), where('leader', '==', S.me.leader))
+      : query(collection(db, 'visits'), where('date', '>=', S.rf.from), where('date', '<=', S.rf.to));
+    resultsSub = onSnapshot(q, s => {
+      S.visits = s.docs.map(d => ({ id: d.id, ...d.data() })).filter(v => v.date >= S.rf.from && v.date <= S.rf.to).sort((a, b) => b.at - a.at); fillResults();
     }, e => toast(explain(e), true));
   }
+  const byRep = vs => { const g = new Map();
+    vs.forEach(v => { const r = g.get(v.by) || { name: v.byName, n: 0, today: 0, last: '', set: new Set() };
+      r.n++; r.set.add(v.code); if (v.date === today()) r.today++; if (v.date > r.last) r.last = v.date; g.set(v.by, r); });
+    return [...g.values()].map(r => ({ ...r, custs: r.set.size })).sort((a, b) => b.custs - a.custs); };
   const inScope = x => (!S.rf.region || x.region === S.rf.region) && (!S.rf.leader || x.leader === S.rf.leader);
   const latest = vs => { const seen = new Map(); vs.forEach(v => seen.has(v.code) || seen.set(v.code, v)); return [...seen.values()]; };
   function stats(p, vs) {
@@ -374,17 +384,18 @@ function start() {
   function resultsView(m) {
     if (!S.rf.from) S.rf.from = S.round.start > '2000-01-01' ? S.round.start : today().slice(0, 8) + '01';
     if (!S.rf.to || S.rf.auto === undefined) { S.rf.to = today(); S.rf.auto = true; }
-    m.innerHTML = `<div class="row"><h1 style="flex:1 1 200px">نتايج الأسعار</h1><button class="btn main" id="xl">نزّل ملف إكسيل</button></div>
+    if (isSup()) S.rf.leader = S.me.leader;
+    m.innerHTML = `<div class="row"><h1 style="flex:1 1 200px">${isSup() ? `نتايج فريق ${esc(S.me.leader)}` : 'نتايج الأسعار'}</h1><button class="btn main" id="xl">نزّل ملف إكسيل</button></div>
       <div class="row"><label class="f">من<input type="date" id="from" value="${S.rf.from}"></label><label class="f">إلى<input type="date" id="to" value="${S.rf.to}"></label>
       <label class="f">المنطقة<select id="rr">${opts(uniq(S.customers.map(c => c.region)), S.rf.region, 'كل المناطق')}</select></label>
-      <label class="f">التيم ليدر<select id="rl">${opts(uniq(S.customers.map(c => c.leader)), S.rf.leader, 'كل التيم ليدرز')}</select></label></div>
+      ${isSup() ? '' : `<label class="f">التيم ليدر<select id="rl">${opts(uniq(S.customers.map(c => c.leader)), S.rf.leader, 'كل التيم ليدرز')}</select></label>`}</div>
       <div id="res" class="stack"></div>
-      <div class="panel stack"><h2>جولة جديدة</h2><p class="soft">${S.round.start > '2000-01-01' ? `الجولة الحالية بدأت <span class="num">${esc(S.round.start)}</span>.` : 'لسه ما حددتش بداية جولة.'}
+      <div class="panel stack" ${isSup() ? 'hidden' : ''}><h2>جولة جديدة</h2><p class="soft">${S.round.start > '2000-01-01' ? `الجولة الحالية بدأت <span class="num">${esc(S.round.start)}</span>.` : 'لسه ما حددتش بداية جولة.'}
         بداية جولة جديدة بترجّع كل العملاء "لسه" عند المناديب، والأسعار القديمة بتفضل محفوظة.</p><button class="btn" id="round">ابدأ جولة جديدة من النهارده</button></div>`;
     $('#from').onchange = e => { if (e.target.value) { S.rf.from = e.target.value; watchResults(); } };
     $('#to').onchange = e => { if (e.target.value) { S.rf.to = e.target.value; S.rf.auto = false; watchResults(); } };
     $('#rr').onchange = e => { S.rf.region = e.target.value; fillResults(); };
-    $('#rl').onchange = e => { S.rf.leader = e.target.value; fillResults(); };
+    if ($('#rl')) $('#rl').onchange = e => { S.rf.leader = e.target.value; fillResults(); };
     $('#xl').onclick = exportExcel;
     $('#round').onclick = async () => {
       if (!confirm('تبدأ جولة جديدة من النهارده؟ كل العملاء هيرجعوا "لسه".')) return;
@@ -405,8 +416,9 @@ function start() {
         <td class="n">${s.n ? `<span class="mode">${fmt(s.mode)}</span>` : '-'}</td><td class="n">${s.n ? fmt(s.min) : '-'}</td><td class="n">${s.n ? fmt(s.avg) : '-'}</td><td class="n">${s.n ? fmt(s.max) : '-'}</td>
         <td class="n">${fmt(s.n)}</td><td class="n">${fmt(s.na)}</td></tr>`).join('')}</tbody></table></div>
       <h2>التغطية حسب التيم ليدر</h2><div class="scroll"><table><tbody>${groups.map(([l, d, t]) => `<tr><td>${esc(l)}</td><td class="n">${fmt(d)} من ${fmt(t)}</td><td style="width:45%"><div class="cover"><i style="width:${d / t * 100}%"></i></div></td></tr>`).join('')}</tbody></table></div>
+      <h2>حسب المندوب</h2><div class="scroll"><table><thead><tr><th>المندوب</th><th class="n">عملاء اتزاروا</th><th class="n">زيارات</th><th class="n">النهارده</th><th class="n">آخر زيارة</th></tr></thead><tbody>${byRep(all).map(r => `<tr><td>${esc(r.name)}</td><td class="n">${fmt(r.custs)}</td><td class="n">${fmt(r.n)}</td><td class="n">${fmt(r.today)}</td><td class="n">${esc(r.last)}</td></tr>`).join('')}</tbody></table></div>
       <h2>آخر الزيارات</h2><div class="scroll"><table><thead><tr><th>التاريخ</th><th>العميل</th><th>المندوب</th>${active().map(p => `<th class="n pcol" style="--c:${esc(p.color)}">${pname(short(p.name))}</th>`).join('')}<th>ملاحظات</th><th></th></tr></thead><tbody>
-      ${all.slice(0, 50).map(v => `<tr><td class="n">${esc(v.date)}</td><td>${esc(v.name)}<br><span class="soft num">${esc(v.code)}</span></td><td>${esc(v.byName)}</td>${active().map(p => `<td class="n">${v.prices[p.id] != null ? fmt(v.prices[p.id]) : v.na.includes(p.id) ? '<span class="soft">مفيش</span>' : '-'}</td>`).join('')}<td>${esc(v.note)}</td><td><button class="btn danger small" data-del="${esc(v.id)}">امسح</button></td></tr>`).join('')}</tbody></table></div>
+      ${all.slice(0, 50).map(v => `<tr><td class="n">${esc(v.date)}</td><td>${esc(v.name)}<br><span class="soft num">${esc(v.code)}</span></td><td>${esc(v.byName)}</td>${active().map(p => `<td class="n">${v.prices[p.id] != null ? fmt(v.prices[p.id]) : v.na.includes(p.id) ? '<span class="soft">مفيش</span>' : '-'}</td>`).join('')}<td>${esc(v.note)}</td><td>${isAdmin() ? `<button class="btn danger small" data-del="${esc(v.id)}">امسح</button>` : ''}</td></tr>`).join('')}</tbody></table></div>
       ${all.length > 50 ? `<p class="soft">معروض آخر 50 من ${fmt(all.length)} زيارة. الباقي في ملف الإكسيل.</p>` : ''}`;
     box.onclick = async e => {
       const id = e.target.dataset?.del; if (!id) return;
@@ -464,14 +476,19 @@ function start() {
     const keep = $('#nu') && Object.fromEntries(new FormData($('#nu')));
     m.innerHTML = `<h1>المستخدمين</h1><form id="nu" class="panel stack"><h2>ضيف مستخدم</h2><div class="row"><label class="f">الاسم<input name="name" required></label>
       <label class="f">اسم الدخول<input name="u" dir="auto" autocapitalize="none" autocomplete="off" maxlength="30" required></label>
-      <label class="f">الصلاحية<select name="role"><option value="rep">مندوب</option><option value="admin">مدير</option></select></label>
+      <label class="f">الصلاحية<select name="role"><option value="rep">مندوب</option><option value="supervisor">مشرف</option><option value="admin">مدير</option></select></label>
+      <label class="f" id="nld" hidden>فريق مين<select name="leader">${uniq(S.customers.map(c => c.leader)).map(l => `<option>${esc(l)}</option>`).join('')}</select></label>
       <label class="f" id="npw" hidden>كلمة السر<input name="p" dir="ltr" minlength="6" autocomplete="new-password"></label></div>
       <p class="soft" id="nhint"></p><button class="btn main">ضيف المستخدم</button></form>
+      <div class="panel stack"><h2>حسابات المشرفين</h2>${(() => { const ls = uniq(S.customers.map(c => c.leader)), have = new Set(S.users.filter(u => u.role === 'supervisor').map(u => u.leader)), miss = ls.filter(l => !have.has(l));
+        return !ls.length ? '<p>ارفع ملف العملاء الأول علشان أسماء المشرفين تظهر.</p>'
+          : miss.length ? `<p>هيتعمل حساب لكل مشرف من غير حساب (${fmt(miss.length)}): ${miss.map(esc).join('، ')}. كل واحد هيدخل باسمه وكلمة سر هتظهرلك مرة واحدة بس.</p><button class="btn main" id="mksup">اعمل حسابات المشرفين</button>`
+          : '<p>كل المشرفين ليهم حسابات.</p>'; })()}<div id="supout" class="stack"></div></div>
       <div class="scroll"><table><thead><tr><th>الاسم</th><th>اسم الدخول</th><th>الصلاحية</th><th></th></tr></thead><tbody>${S.users.map(u => `<tr><td>${esc(u.name)}</td><td><bdi>${esc(showUser(u.email))}</bdi></td>
-        <td>${u.role === 'admin' ? 'مدير' : 'مندوب'}</td><td>${u.email === S.user.email ? '<span class="soft">حسابك</span>' : `<button class="btn small ${u.active ? 'danger' : ''}" data-u="${esc(u.email)}">${u.active ? 'وقّف الحساب' : 'فعّل الحساب'}</button>`}</td></tr>`).join('')}</tbody></table></div>`;
+        <td>${ROLES[u.role] || 'مندوب'}${u.leader ? `<br><span class="soft">${esc(u.leader)}</span>` : ''}</td><td>${u.email === S.user.email ? '<span class="soft">حسابك</span>' : `<button class="btn small ${u.active ? 'danger' : ''}" data-u="${esc(u.email)}">${u.active ? 'وقّف الحساب' : 'فعّل الحساب'}</button>`}</td></tr>`).join('')}</tbody></table></div>`;
     if (keep) for (const [k, v] of Object.entries(keep)) $('#nu').elements[k].value = v;
-    const syncRole = () => { const adm = $('#nu').role.value === 'admin'; $('#npw').hidden = !adm; $('#nu').p.required = adm;
-      $('#nhint').textContent = adm ? 'المدير بيدخل باسم المستخدم وكلمة السر. سلّمه كلمة السر بنفسك، لأنها مش هتظهر تاني.' : 'مش لازم تضيف المناديب. أي حد يكتب اسمه في شاشة الدخول بيتعمله حساب مندوب لوحده. استخدم الفورم ده أساسًا لإضافة مدير.'; };
+    const syncRole = () => { const r = $('#nu').role.value, adm = r !== 'rep'; $('#npw').hidden = !adm; $('#nu').p.required = adm; $('#nld').hidden = r !== 'supervisor';
+      $('#nhint').textContent = r === 'supervisor' ? 'المشرف بيشوف زيارات فريقه بس، وبيدخل باسمه وكلمة السر.' : adm ? 'المدير بيدخل باسم المستخدم وكلمة السر. سلّمه كلمة السر بنفسك، لأنها مش هتظهر تاني.' : 'مش لازم تضيف المناديب. أي حد يكتب اسمه في شاشة الدخول بيتعمله حساب مندوب لوحده. استخدم الفورم ده أساسًا لإضافة مدير.'; };
     $('#nu').role.onchange = syncRole; syncRole();
     $('#nu').onsubmit = async e => {
       e.preventDefault();
@@ -483,11 +500,38 @@ function start() {
       const tmp = initializeApp(firebaseConfig, 'new-user-' + Date.now());
       try {
         const cred = await createUserWithEmailAndPassword(getAuth(tmp), email, role === 'admin' ? f.p.value : repPass(f.u.value));
-        try { await setDoc(doc(db, 'users', email), { name, role, active: true }); }
+        try { await setDoc(doc(db, 'users', email), role === 'supervisor' ? { name, role, active: true, leader: f.leader.value } : { name, role, active: true }); }
         catch (x) { await deleteUser(cred.user); throw x; }
         const nf = $('#nu'); if (nf) { nf.reset(); syncRole(); } toast(`${name} اتضاف`);
       } catch (x) { toast(explain(x), true); }
       finally { await deleteApp(tmp); const nb = $('#nu .main'); if (nb) nb.disabled = false; }
+    };
+    const mk = $('#mksup');
+    if (mk) mk.onclick = async () => {
+      const have = new Set(S.users.filter(u => u.role === 'supervisor').map(u => u.leader));
+      const miss = uniq(S.customers.map(c => c.leader)).filter(l => !have.has(l));
+      if (!confirm(`هيتعمل ${miss.length} حساب مشرف. كمّل؟`)) return;
+      mk.disabled = true; mk.textContent = 'جاري العمل…';
+      const abc = 'abcdefghjkmnpqrstuvwxyz23456789', made = [], fail = [];
+      const tmp = initializeApp(firebaseConfig, 'sup-' + Date.now()), ta = getAuth(tmp);
+      for (const l of miss) {
+        const pass = [...crypto.getRandomValues(new Uint32Array(8))].map(x => abc[x % abc.length]).join('');
+        if (!validUser(cleanUser(l))) { fail.push([l, 'الاسم فيه رموز أو أطول من 30 حرف']); continue; }
+        try {
+          const cred = await createUserWithEmailAndPassword(ta, toEmail(l), pass);
+          try { await setDoc(doc(db, 'users', toEmail(l)), { name: l, role: 'supervisor', active: true, leader: l }); }
+          catch (x) { await deleteUser(cred.user); throw x; }
+          made.push([l, pass]);
+        } catch (x) { fail.push([l, /email-already-in-use/.test(x.code || '') ? 'الاسم ده ليه حساب قبل كده' : explain(x)]); }
+      }
+      await deleteApp(tmp);
+      const text = made.map(([l, p]) => `${l}\nاسم الدخول: ${l}\nكلمة السر: ${p}`).join('\n\n');
+      const out = $('#supout'); if (!out) return;
+      out.innerHTML = (made.length ? `<p class="err">انسخ كلمات السر دي دلوقتي وابعت لكل مشرف بتاعته. مش هتظهر تاني.</p>
+        <div class="scroll"><table><thead><tr><th>المشرف واسم الدخول</th><th>كلمة السر</th></tr></thead><tbody>${made.map(([l, p]) => `<tr><td>${esc(l)}</td><td><span class="num" style="font-weight:650;font-size:1.05rem">${p}</span></td></tr>`).join('')}</tbody></table></div>
+        <button class="btn" id="cpsup">انسخ الكل</button>` : '') + (fail.length ? `<p>ماتعملش: ${fail.map(([l, w]) => `${esc(l)} (${esc(w)})`).join('، ')}</p>` : '');
+      const cp = $('#cpsup'); if (cp) cp.onclick = () => navigator.clipboard.writeText(text).then(() => toast('اتنسخ'), () => toast('النسخ ما اشتغلش. انسخهم بإيدك من الجدول.', true));
+      mk.remove();
     };
     $('tbody', m).onclick = async e => {
       const id = e.target.dataset?.u; if (!id) return;
