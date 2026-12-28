@@ -30,7 +30,12 @@ service cloud.firestore {
 
     match /users/{email} {
       allow get: if signedIn() && (request.auth.token.email == email || admin());
-      allow list, write: if admin();
+      allow list, update, delete: if admin();
+      // أي حد بيدخل باسم جديد بيعمل لنفسه حساب مندوب متفعل، ومايقدرش يدّي نفسه صلاحية مدير
+      allow create: if admin() || (signedIn() && request.auth.token.email == email
+        && request.resource.data.keys().hasOnly(['name', 'role', 'active'])
+        && request.resource.data.role == 'rep' && request.resource.data.active == true
+        && request.resource.data.name is string && request.resource.data.name.size() <= 40);
     }
     match /config/{doc} {
       allow read: if member();

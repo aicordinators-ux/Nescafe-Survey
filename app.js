@@ -6,7 +6,8 @@ import { initializeFirestore, persistentLocalCache, persistentMultipleTabManager
   updateDoc, deleteDoc, collection, query, where, onSnapshot, writeBatch, serverTimestamp }
   from 'https://www.gstatic.com/firebasejs/13.5.1/firebase-firestore.js';
 
-const DOMAIN = '@price-survey.local'; // Firebase محتاج إيميل، فبنكمّل اسم المستخدم بالنهاية دي من غير ما حد يشوفها
+const DOMAIN = '@price-survey.local';
+const OWNER = 'admin' + DOMAIN;     // لازم يطابق owner() في firestore.rules // Firebase محتاج إيميل، فبنكمّل اسم المستخدم بالنهاية دي من غير ما حد يشوفها
 const CHUNK = 300;                    // عدد العملاء في كل مستند
 const DEFAULT_CATALOG = {
   priceLabel: 'سعر بيع الكيس الواحد للمستهلك بالجنيه',
@@ -93,8 +94,9 @@ function start() {
       const ref = doc(db, 'users', user.email);
       let snap = await getDoc(ref);
       if (!snap.exists()) {
-        // القواعد بتسمح بده للمدير الرئيسي بس، وأي حد تاني بيترفض
-        try { await setDoc(ref, { name: 'المدير', role: 'admin', active: true }); snap = await getDoc(ref); }
+        // أول دخول: المدير الرئيسي بياخد صلاحية مدير، وأي اسم تاني بيبقى مندوب
+        const first = user.email === OWNER ? { name: 'المدير', role: 'admin', active: true } : { name: showUser(user.email), role: 'rep', active: true };
+        try { await setDoc(ref, first); snap = await getDoc(ref); }
         catch (e) { if (e.code === 'permission-denied') return blocked(); throw e; }
       }
       if (run !== session) return;
@@ -110,7 +112,7 @@ function start() {
 
   function blocked() {
     app.innerHTML = `<div class="login stack"><h1>الحساب ده مش متفعل</h1>
-      <p>اطلب من المدير يضيف حسابك أو يفعّله من صفحة المستخدمين.</p>
+      <p>المدير وقّف الحساب ده. اطلب منه يفعّله من صفحة المستخدمين.</p>
       <p class="soft num">${esc(showUser(S.user.email))}</p><button class="btn main" id="out">خروج</button></div>`;
     $('#out').onclick = () => signOut(auth);
   }
@@ -121,7 +123,7 @@ function start() {
       <label class="f" id="pw" hidden>كلمة السر<input name="p" type="password" autocomplete="current-password" dir="ltr"></label>
       <p class="err" role="alert"></p><button class="btn main" style="width:100%">دخول</button></form>`;
     const f = $('form'), pw = $('#pw'), err = $('.err', f);
-    const needPw = () => cleanUser(f.u.value) === 'admin';
+    const needPw = () => toEmail(f.u.value) === OWNER;
     const syncPw = () => { if (needPw()) pw.hidden = false; };
     // تغيير الاسم بيرجّع الشاشة لاسم المستخدم بس، إلا لو الاسم admin
     f.u.oninput = () => { if (!needPw()) { pw.hidden = true; f.p.value = ''; } syncPw(); err.textContent = ''; };
@@ -131,17 +133,23 @@ function start() {
       if (!validUser(u)) { err.textContent = 'اسم المستخدم حروف إنجليزي وأرقام بس، من غير مسافات.'; return; }
       if (!pw.hidden && !f.p.value) { err.textContent = 'اكتب كلمة السر.'; f.p.focus(); return; }
       b.disabled = true; err.textContent = '';
+      const noMatch = x => /invalid-credential|wrong-password|user-not-found|invalid-login/.test(x?.code || '');
       try {
-        if (!pw.hidden && f.p.value) await signInWithEmailAndPassword(auth, toEmail(u), f.p.value);
-        else await signInWithEmailAndPassword(auth, toEmail(u), repPass(u));
-      } catch (x) {
-        b.disabled = false;
-        if (pw.hidden && /invalid-credential|wrong-password|user-not-found/.test(x.code || '')) {
-          // يا إما الاسم مش متسجل، يا إما ده حساب مدير ليه كلمة سر
-          pw.hidden = false; f.p.focus();
-          err.textContent = 'الاسم ده مش متسجل كمندوب. لو ده حساب مدير اكتب كلمة السر، ولو إنت مندوب راجع المدير.';
-        } else err.textContent = explain(x);
-      }
+        if (!pw.hidden) return await signInWithEmailAndPassword(auth, toEmail(u), f.p.value);
+        try { await signInWithEmailAndPassword(auth, toEmail(u), repPass(u)); }
+        catch (x) {
+          if (!noMatch(x)) throw x;
+          // اسم جديد: نعمله حساب مندوب على طول
+          try { await createUserWithEmailAndPassword(auth, toEmail(u), repPass(u)); }
+          catch (y) {
+            if (!/email-already-in-use/.test(y.code || '')) throw y;
+            // الاسم موجود وليه كلمة سر (مدير، أو حساب اتعمل قبل كده بكلمة سر)
+            pw.hidden = false; f.p.focus();
+            err.textContent = 'الاسم ده متسجل بكلمة سر. اكتب كلمة السر، أو ادخل باسم تاني.';
+          }
+        }
+      } catch (x) { err.textContent = explain(x); }
+      finally { b.disabled = false; }
     };
     syncPw();
   }
@@ -426,7 +434,7 @@ function start() {
         <td>${u.role === 'admin' ? 'مدير' : 'مندوب'}</td><td>${u.email === S.user.email ? '<span class="soft">حسابك</span>' : `<button class="btn small ${u.active ? 'danger' : ''}" data-u="${esc(u.email)}">${u.active ? 'وقّف الحساب' : 'فعّل الحساب'}</button>`}</td></tr>`).join('')}</tbody></table></div>`;
     if (keep) for (const [k, v] of Object.entries(keep)) $('#nu').elements[k].value = v;
     const syncRole = () => { const adm = $('#nu').role.value === 'admin'; $('#npw').hidden = !adm; $('#nu').p.required = adm;
-      $('#nhint').textContent = adm ? 'المدير بيدخل باسم المستخدم وكلمة السر. سلّمه كلمة السر بنفسك، لأنها مش هتظهر تاني.' : 'المندوب بيدخل باسم المستخدم بس، من غير كلمة سر.'; };
+      $('#nhint').textContent = adm ? 'المدير بيدخل باسم المستخدم وكلمة السر. سلّمه كلمة السر بنفسك، لأنها مش هتظهر تاني.' : 'مش لازم تضيف المناديب. أي حد يكتب اسم جديد في شاشة الدخول بيتعمله حساب مندوب لوحده. ضيف هنا بس لو عاوز تحدد اسمه بالعربي.'; };
     $('#nu').role.onchange = syncRole; syncRole();
     $('#nu').onsubmit = async e => {
       e.preventDefault();
